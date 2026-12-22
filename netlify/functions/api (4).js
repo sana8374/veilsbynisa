@@ -1,0 +1,301 @@
+// Veils by Nisa - Netlify function (one file, no packages to install).
+// Does: Razorpay payments, MSG91 OTP, order emails (customer + client) via Resend, Delhivery pincode check + shipment creation.
+// ALL secrets live only in Netlify > Environment variables (never in index.html or GitHub). The list is in SETUP-GUIDE.md.
+const crypto = require("crypto");
+
+const BRAND = "Veils by Nisa";
+// Trusted prices + names. KEEP THESE THE SAME as PRODUCTS in index.html whenever a price or name changes.
+const PRODUCTS = {
+  "georgette-shimmer":   { name: "Premium Georgette Shimmer Hijab", price: 279 },
+  "cotton":              { name: "Cotton Hijab",                    price: 299 },
+  "chiffon":             { name: "Premium Chiffon Hijab",           price: 349 },
+  "jersey":              { name: "Premium Classic Jersey Hijab",    price: 329 },
+  "malaysian-georgette": { name: "Malaysian Georgette Hijab",       price: 329 },
+  "pashmina":            { name: "Pashmina Hijab",                  price: 599 }
+};
+const FREE_SHIP_MIN = 999, SHIP_FEE = 80, COD_FEE = 80;   // same as CONFIG in index.html
+
+const env = k => (process.env[k] || "").trim();
+const json = (code, body) => ({ statusCode: code, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" }, body: JSON.stringify(body) });
+const page = (code, body) => ({ statusCode: code, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex" }, body });
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const R = n => "\u20B9" + Number(n).toLocaleString("en-IN");
+const timeout = ms => AbortSignal.timeout(ms);
+
+/* ---------- signed tokens (OTP-verified proof, and the "create shipment" link) ---------- */
+const sign = obj => {
+  const s = env("APP_SECRET"); if (!s) throw new Error("APP_SECRET missing");
+  const p = Buffer.from(JSON.stringify(obj)).toString("base64url");
+  return p + "." + crypto.createHmac("sha256", s).update(p).digest("base64url");
+};
+const unsign = tok => {
+  try {
+    const s = env("APP_SECRET"); if (!s || typeof tok !== "string") return null;
+    const [p, g] = tok.split("."); if (!p || !g) return null;
+    const e = Buffer.from(crypto.createHmac("sha256", s).update(p).digest("base64url")), b = Buffer.from(g);
+    if (e.length !== b.length || !crypto.timingSafeEqual(e, b)) return null;
+    return JSON.parse(Buffer.from(p, "base64url").toString());
+  } catch (e) { return null; }
+};
+const otpRequired = () => env("OTP_REQUIRED").toLowerCase() === "true";
+const otpTokenOk = (tok, phone) => { const v = unsign(tok); return !!(v && v.k === "otp" && v.p === phone && v.e > Date.now()); };
+
+/* ---------- helpers ---------- */
+function normItems(list) {
+  if (!Array.isArray(list) || !list.length || list.length > 30) return null;
+  const out = [];
+  for (const it of list) {
+    const p = PRODUCTS[it && it.id], qty = Number(it && it.qty);
+    if (!p || !Number.isInteger(qty) || qty < 1 || qty > 100) return null;
+    out.push({ id: it.id, name: p.name, price: p.price, qty, opt: String(it.opt || "").slice(0, 60) });
+  }
+  return out;
+}
+const calc = (items, pay) => {
+  const sub = items.reduce((a, i) => a + i.price * i.qty, 0), ship = sub >= FREE_SHIP_MIN ? 0 : SHIP_FEE, cod = pay === "COD" ? COD_FEE : 0;
+  return { sub, ship, cod, total: sub + ship + cod };
+};
+function cleanCustomer(o) {
+  const c = {
+    name: String(o.name || "").trim().slice(0, 80), phone: String(o.phone || "").trim(),
+    email: String(o.email || "").trim().toLowerCase().slice(0, 120), address: String(o.address || "").trim().slice(0, 300),
+    city: String(o.city || "").trim().slice(0, 60), pin: String(o.pin || "").trim()
+  };
+  if (c.name.length < 2 || !/^[6-9]\d{9}$/.test(c.phone) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(c.email) ||
+      c.address.length < 8 || c.city.length < 2 || !/^\d{6}$/.test(c.pin)) return null;
+  return c;
+}
+const siteOf = event => env("SITE_URL") || ("https://" + ((event.headers && (event.headers["x-forwarded-host"] || event.headers.host)) || "localhost"));
+const baseOf = event => siteOf(event).replace(/\/$/, "") + "/.netlify/functions/api";
+const rzAuth = () => "Basic " + Buffer.from(env("RAZORPAY_KEY_ID") + ":" + env("RAZORPAY_KEY_SECRET")).toString("base64");
+
+/* ---------- Delhivery ---------- */
+const dlHost = () => env("DELHIVERY_ENV").toLowerCase() === "live" ? "https://track.delhivery.com" : "https://staging-express.delhivery.com";
+async function pinInfo(pin) {
+  const tok = env("DELHIVERY_TOKEN"); if (!tok) return { unknown: true };
+  try {
+    const r = await fetch(`${dlHost()}/c/api/pin-codes/json/?filter_codes=${encodeURIComponent(pin)}`, { headers: { Authorization: "Token " + tok, Accept: "application/json" }, signal: timeout(8000) });
+    if (!r.ok) return { unknown: true };
+    const d = await r.json();
+    const pc = d && d.delivery_codes && d.delivery_codes[0] && d.delivery_codes[0].postal_code;
+    if (!pc) return { serviceable: false };
+    return { serviceable: true, cod: pc.cod === "Y", prepaid: pc.pre_paid === "Y" };
+  } catch (e) { return { unknown: true }; }
+}
+async function createShipment(d) {
+  const tok = env("DELHIVERY_TOKEN"), pickup = env("DELHIVERY_PICKUP_NAME");
+  if (!tok || !pickup) return { ok: false, error: "Delhivery is not set up yet (DELHIVERY_TOKEN or DELHIVERY_PICKUP_NAME is missing in Netlify)." };
+  const qty = d.it.reduce((a, i) => a + i[2], 0), grams = Math.max(100, qty * (Number(env("ITEM_WEIGHT_GRAMS")) || 100));
+  const sh = {
+    name: d.n, add: d.ad, pin: d.pin, city: d.c, country: "India", phone: d.ph, order: d.id,
+    payment_mode: d.py === "COD" ? "COD" : "Prepaid", cod_amount: d.py === "COD" ? d.tot : 0, total_amount: d.tot,
+    products_desc: d.it.map(i => `${i[0]} ${i[1]} x${i[2]}`).join("; ").slice(0, 200), quantity: qty, weight: grams,
+    seller_name: BRAND, shipping_mode: "Surface"
+  };
+  try {
+    const r = await fetch(dlHost() + "/api/cmu/create.json", {
+      method: "POST", signal: timeout(15000),
+      headers: { Authorization: "Token " + tok, Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ format: "json", data: JSON.stringify({ shipments: [sh], pickup_location: { name: pickup } }) }).toString()
+    });
+    const text = await r.text(); let j = {}; try { j = JSON.parse(text); } catch (e) {}
+    const pk = j.packages && j.packages[0];
+    if (r.ok && j.success !== false && pk && pk.waybill && String(pk.status || "Success").toLowerCase() !== "fail") return { ok: true, awb: String(pk.waybill) };
+    const why = (pk && pk.remarks && [].concat(pk.remarks).join(" ")) || j.rmk || j.error || text.slice(0, 300) || ("HTTP " + r.status);
+    return { ok: false, error: String(why) };
+  } catch (e) { return { ok: false, error: "Could not reach Delhivery: " + e.message }; }
+}
+
+/* ---------- email (Resend) ---------- */
+async function sendMail({ to, subject, html, replyTo }) {
+  const key = env("RESEND_API_KEY"), from = env("EMAIL_FROM");
+  const list = [].concat(to).filter(Boolean);
+  if (!key || !from || !list.length) return false;
+  try {
+    const r = await fetch("https://api.resend.com/emails", {
+      method: "POST", signal: timeout(10000),
+      headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+      body: JSON.stringify({ from, to: list, subject, html, ...(replyTo ? { reply_to: replyTo } : {}) })
+    });
+    return r.ok;
+  } catch (e) { return false; }
+}
+const ownerEmails = () => env("OWNER_EMAIL").split(",").map(s => s.trim()).filter(Boolean);
+const wrap = inner => `<div style="font-family:Arial,Helvetica,sans-serif;max-width:560px;margin:auto;color:#2b1a24;line-height:1.5"><div style="background:#47112f;color:#fbf1ec;padding:18px 22px;font-size:20px;letter-spacing:1px">${BRAND}</div><div style="padding:22px;border:1px solid #ecd9d2;border-top:0">${inner}</div></div>`;
+const rowsHtml = items => items.map(i => `<tr><td style="padding:6px 0;border-bottom:1px solid #f0e4df">${esc(i.name)}<br><span style="color:#85606f;font-size:13px">${esc(i.opt)}</span></td><td style="padding:6px 8px;border-bottom:1px solid #f0e4df;text-align:center">x${i.qty}</td><td style="padding:6px 0;border-bottom:1px solid #f0e4df;text-align:right">${R(i.price * i.qty)}</td></tr>`).join("");
+const totalsHtml = t => `<table style="width:100%;margin-top:10px;font-size:14px"><tr><td>Subtotal</td><td style="text-align:right">${R(t.sub)}</td></tr><tr><td>Delivery</td><td style="text-align:right">${t.ship ? R(t.ship) : "Free"}</td></tr>${t.cod ? `<tr><td>Cash on delivery charge</td><td style="text-align:right">${R(t.cod)}</td></tr>` : ""}<tr><td style="padding-top:6px"><b>Total</b></td><td style="text-align:right;padding-top:6px"><b>${R(t.total)}</b></td></tr></table>`;
+
+function customerMail(rec) {
+  const paid = rec.pay === "Online";
+  return wrap(`<p>Hi ${esc(rec.c.name)},</p><p>Thank you for your order with ${BRAND}. We have received it${paid ? " and your payment" : ""}.</p>
+  <p><b>Order ${esc(rec.id)}</b></p><table style="width:100%;font-size:14px;border-collapse:collapse">${rowsHtml(rec.items)}</table>${totalsHtml(rec.t)}
+  <p style="margin-top:16px"><b>Payment:</b> ${paid ? "Paid online (ref " + esc(rec.payId) + ")" : "Cash on Delivery. Please keep " + R(rec.t.total) + " ready."}</p>
+  <p><b>Delivery address:</b><br>${esc(rec.c.name)}, ${esc(rec.c.phone)}<br>${esc(rec.c.address)}, ${esc(rec.c.city)} ${esc(rec.c.pin)}</p>
+  <p>Orders are usually delivered within 5\u20138 working days. We will email you the tracking details as soon as your parcel is shipped.</p>
+  <p style="font-size:13px;color:#85606f">Questions? Reply to this email or WhatsApp us on +${esc(env("WHATSAPP_NUMBER") || "919819196619")}. Exchanges are only for defective, damaged or incorrect products, with a 360\u00B0 unboxing video shared within 24 hours of delivery.</p>`);
+}
+function ownerMail(rec, link, pinNote) {
+  return wrap(`<p><b>New order ${esc(rec.id)}</b> \u2013 ${rec.pay === "Online" ? "PAID ONLINE (ref " + esc(rec.payId) + ")" : "CASH ON DELIVERY (collect " + R(rec.t.total) + ")"}</p>
+  <table style="width:100%;font-size:14px;border-collapse:collapse">${rowsHtml(rec.items)}</table>${totalsHtml(rec.t)}
+  <p style="margin-top:16px"><b>Customer</b><br>${esc(rec.c.name)}<br>Phone: ${esc(rec.c.phone)}<br>Email: ${esc(rec.c.email)}<br>${esc(rec.c.address)}, ${esc(rec.c.city)} ${esc(rec.c.pin)}</p>
+  ${pinNote ? `<p style="color:#a44f6b"><b>${esc(pinNote)}</b></p>` : ""}
+  ${link ? `<p style="margin:22px 0"><a href="${link}" style="background:#47112f;color:#fff;padding:12px 22px;border-radius:999px;text-decoration:none">Create Delhivery shipment</a></p><p style="font-size:12px;color:#85606f">Do not forward this email: anyone with the button can create a shipment.</p>` : `<p style="color:#85606f">Delhivery is not connected yet, so create the shipment manually.</p>`}`);
+}
+const shippedMail = (d, awb) => wrap(`<p>Hi ${esc(d.n)},</p><p>Good news! Your order <b>${esc(d.id)}</b> has been shipped with Delhivery.</p><p><b>Tracking number (AWB):</b> ${esc(awb)}</p>
+  <p><a href="https://www.delhivery.com/track-v2/package/${encodeURIComponent(awb)}" style="background:#47112f;color:#fff;padding:12px 22px;border-radius:999px;text-decoration:none">Track your parcel</a></p>
+  ${d.py === "COD" ? `<p>Please keep ${R(d.tot)} ready for Cash on Delivery.</p>` : ""}<p style="font-size:13px;color:#85606f">Thank you for shopping with ${BRAND}.</p>`);
+
+async function recordForm(event, data) {   // saves the verified order in Netlify > Forms > orders
+  try {
+    await fetch(siteOf(event).replace(/\/$/, "") + "/", { method: "POST", signal: timeout(8000), headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ "form-name": "orders", ...data }).toString() });
+  } catch (e) {}
+}
+
+/* ---------- OTP (MSG91) ---------- */
+const lastSend = {};   // tiny cool-down so one number cannot be spammed (per warm server instance)
+async function otpSend(phone) {
+  if (!/^[6-9]\d{9}$/.test(phone)) return { ok: false, error: "Enter a valid 10-digit mobile number." };
+  if (!env("MSG91_AUTHKEY") || !env("MSG91_TEMPLATE_ID")) return { ok: false, error: "OTP is not configured yet." };
+  if (Date.now() - (lastSend[phone] || 0) < 30000) return { ok: false, error: "Please wait 30 seconds before asking for another OTP." };
+  lastSend[phone] = Date.now();
+  try {
+    const r = await fetch(`https://control.msg91.com/api/v5/otp?template_id=${encodeURIComponent(env("MSG91_TEMPLATE_ID"))}&mobile=91${phone}&otp_expiry=10&otp_length=6`,
+      { method: "POST", signal: timeout(10000), headers: { authkey: env("MSG91_AUTHKEY"), "Content-Type": "application/json", Accept: "application/json" }, body: "{}" });
+    const j = await r.json().catch(() => ({}));
+    return j.type === "success" ? { ok: true } : { ok: false, error: "Could not send OTP. Please try again." };
+  } catch (e) { return { ok: false, error: "Could not send OTP. Please try again." }; }
+}
+async function otpVerify(phone, code) {
+  if (!/^[6-9]\d{9}$/.test(phone) || !/^\d{4,8}$/.test(String(code || ""))) return { ok: false };
+  try {
+    const r = await fetch(`https://control.msg91.com/api/v5/otp/verify?mobile=91${phone}&otp=${encodeURIComponent(code)}`,
+      { signal: timeout(10000), headers: { authkey: env("MSG91_AUTHKEY"), Accept: "application/json" } });
+    const j = await r.json().catch(() => ({}));
+    if (j.type !== "success") return { ok: false };
+    return { ok: true, token: sign({ k: "otp", p: phone, e: Date.now() + 30 * 60 * 1000 }) };
+  } catch (e) { return { ok: false }; }
+}
+
+/* ---------- the shipment page the client opens from the email ---------- */
+const shell = (title, inner) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><meta name="robots" content="noindex"></head><body style="font-family:Arial,sans-serif;background:#fbf1ec;color:#2b1a24;margin:0;padding:20px"><div style="max-width:560px;margin:auto;background:#fff;border-radius:14px;padding:22px"><h2 style="margin-top:0;color:#47112f">${BRAND}</h2>${inner}</div></body></html>`;
+function shipPage(d, tok) {
+  return shell("Create shipment", `<h3>Order ${esc(d.id)}</h3><p>${esc(d.n)}, ${esc(d.ph)}<br>${esc(d.ad)}, ${esc(d.c)} ${esc(d.pin)}</p>
+  <p>${d.it.map(i => `${esc(i[0])} (${esc(i[1])}) x${i[2]}`).join("<br>")}</p>
+  <p><b>${d.py === "COD" ? "Cash on Delivery: collect " + R(d.tot) : "Prepaid: already paid " + R(d.tot)}</b></p>
+  <form method="POST" action=""><input type="hidden" name="t" value="${esc(tok)}"><button style="background:#47112f;color:#fff;border:0;border-radius:999px;padding:14px 26px;font-size:16px;cursor:pointer">Create Delhivery shipment</button></form>
+  <p style="font-size:13px;color:#85606f">Click only once. The customer will be emailed the tracking number.</p>`);
+}
+
+/* ---------- main ---------- */
+exports.handler = async (event) => {
+  const route = event.path.replace(/^.*\/api/, "").replace(/\/+$/, "") || "/";
+  const method = event.httpMethod, q = event.queryStringParameters || {};
+
+  // read-only routes
+  if (method === "GET") {
+    if (route === "/config") return json(200, { ok: true, otp: otpRequired() });
+    if (route === "/delhivery/pincode") {
+      const pin = String(q.pin || "");
+      if (!/^\d{6}$/.test(pin)) return json(400, { ok: false });
+      return json(200, { ok: true, ...(await pinInfo(pin)) });
+    }
+    if (route === "/ship") {
+      const d = unsign(q.t);
+      if (!d || d.k !== "ship" || Date.now() - d.t > 60 * 864e5) return page(400, shell("Link problem", "<p>This link is invalid or too old.</p>"));
+      return page(200, shipPage(d, q.t));
+    }
+    return json(404, { ok: false });
+  }
+  if (method !== "POST") return json(405, { ok: false });
+
+  // the shipment button
+  if (route === "/ship") {
+    let raw = event.body || ""; if (event.isBase64Encoded) raw = Buffer.from(raw, "base64").toString();
+    const tok = new URLSearchParams(raw).get("t"), d = unsign(tok);
+    if (!d || d.k !== "ship" || Date.now() - d.t > 60 * 864e5) return page(400, shell("Link problem", "<p>This link is invalid or too old.</p>"));
+    const r = await createShipment(d);
+    if (!r.ok) return page(200, shell("Shipment problem", `<h3>Shipment was NOT created</h3><p style="color:#a44f6b">${esc(r.error)}</p><p>Fix the problem above (or create it manually in Delhivery) and use the email button again.</p>`));
+    const mailed = await sendMail({ to: d.em, subject: `Your order ${d.id} has been shipped`, html: shippedMail(d, r.awb), replyTo: ownerEmails()[0] });
+    return page(200, shell("Shipment created", `<h3>\u2705 Shipment created</h3><p>Order <b>${esc(d.id)}</b><br>Tracking number (AWB): <b>${esc(r.awb)}</b></p>
+      <p><a href="https://www.delhivery.com/track-v2/package/${encodeURIComponent(r.awb)}">Track on Delhivery</a></p>
+      <p>${mailed ? "The customer has been emailed the tracking number." : "The tracking email could not be sent. Please send the AWB to the customer."}</p>
+      <p style="font-size:13px;color:#85606f">Next: print the label and schedule the pickup in your Delhivery dashboard.</p>`));
+  }
+
+  let body = {};
+  try { body = JSON.parse(event.body || "{}"); } catch (e) { return json(400, { ok: false }); }
+  const KEY_ID = env("RAZORPAY_KEY_ID"), KEY_SECRET = env("RAZORPAY_KEY_SECRET");
+
+  /* OTP */
+  if (route === "/otp/send") return json(200, await otpSend(String(body.phone || "")));
+  if (route === "/otp/verify") return json(200, await otpVerify(String(body.phone || ""), body.code));
+
+  /* start an online payment */
+  if (route === "/razorpay/order") {
+    if (!KEY_ID || !KEY_SECRET) return json(500, { ok: false, error: "Payment keys not set" });
+    const o = body.order || {}, items = normItems(o.items), c = cleanCustomer(o);
+    if (!items || !c) return json(400, { ok: false, error: "Please check your details and try again." });
+    if (otpRequired() && !otpTokenOk(body.token, c.phone)) return json(403, { ok: false, error: "Please verify your mobile number with OTP first." });
+    const pi = await pinInfo(c.pin);
+    if (pi.serviceable === false || pi.prepaid === false) return json(200, { ok: false, error: "Sorry, we cannot deliver to this pincode yet." });
+    const t = calc(items, "Online");
+    const res = await fetch("https://api.razorpay.com/v1/orders", {
+      method: "POST", headers: { "Content-Type": "application/json", Authorization: rzAuth() },
+      body: JSON.stringify({ amount: t.total * 100, currency: "INR", receipt: String(o.id || "").slice(0, 40),
+        notes: { order: String(o.id || "").slice(0, 40), customer: c.name.slice(0, 100), phone: c.phone, email: c.email,
+          items: items.map(i => `${i.name} (${i.opt}) x${i.qty}`).join("; ").slice(0, 250), address: `${c.address}, ${c.city} ${c.pin}`.slice(0, 250) } })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.id) return json(502, { ok: false });
+    return json(200, { ok: true, key: KEY_ID, order_id: data.id, amount: data.amount });
+  }
+
+  if (route === "/razorpay/verify") {
+    if (!KEY_SECRET) return json(500, { ok: false });
+    const { razorpay_order_id: oid, razorpay_payment_id: pid, razorpay_signature: sig } = body;
+    if (!oid || !pid || !sig) return json(400, { ok: false });
+    const expected = crypto.createHmac("sha256", KEY_SECRET).update(oid + "|" + pid).digest("hex");
+    const a = Buffer.from(expected), b = Buffer.from(String(sig));
+    return json(200, { ok: a.length === b.length && crypto.timingSafeEqual(a, b) });
+  }
+
+  /* place the order: verify everything, record it, email both sides */
+  if (route === "/order") {
+    const o = body.order || {}, items = normItems(o.items), c = cleanCustomer(o), pay = o.payment === "Online" ? "Online" : "COD";
+    if (!items || !c || !/^[A-Za-z0-9-]{4,24}$/.test(String(o.id || ""))) return json(400, { ok: false, error: "Please check your details and try again." });
+    if (otpRequired() && !otpTokenOk(body.token, c.phone)) return json(403, { ok: false, error: "Please verify your mobile number with OTP first." });
+    const t = calc(items, pay); let payId = "", pinNote = "";
+    const pi = await pinInfo(c.pin);
+    if (pay === "COD") {
+      if (pi.serviceable === false) return json(200, { ok: false, error: "Sorry, we cannot deliver to this pincode yet." });
+      if (pi.cod === false) return json(200, { ok: false, error: "Cash on Delivery is not available for this pincode. Please pay online." });
+    } else {
+      const p = body.payment || {};
+      if (!KEY_SECRET || !p.razorpay_order_id || !p.razorpay_payment_id || !p.razorpay_signature) return json(400, { ok: false, error: "Payment could not be confirmed." });
+      const exp = Buffer.from(crypto.createHmac("sha256", KEY_SECRET).update(p.razorpay_order_id + "|" + p.razorpay_payment_id).digest("hex")), got = Buffer.from(String(p.razorpay_signature));
+      if (exp.length !== got.length || !crypto.timingSafeEqual(exp, got)) return json(400, { ok: false, error: "Payment could not be confirmed." });
+      try {   // the paid amount and order id must match this cart
+        const rr = await fetch("https://api.razorpay.com/v1/orders/" + encodeURIComponent(p.razorpay_order_id), { headers: { Authorization: rzAuth() }, signal: timeout(10000) });
+        const rd = await rr.json();
+        if (!rr.ok || rd.amount !== t.total * 100 || String(rd.receipt) !== String(o.id)) return json(400, { ok: false, error: "Payment amount does not match this order." });
+      } catch (e) { return json(502, { ok: false, error: "Could not confirm the payment. Please WhatsApp us with order " + o.id + "." }); }
+      payId = p.razorpay_payment_id;
+      if (pi.serviceable === false) pinNote = "Delhivery says this pincode is NOT serviceable. The customer has already paid, so please check this order.";
+    }
+    const rec = { id: o.id, c, items, t, pay, payId };
+    let link = "";
+    if (env("APP_SECRET") && env("DELHIVERY_TOKEN")) {
+      const tok = sign({ k: "ship", t: Date.now(), id: rec.id, n: c.name, ph: c.phone, em: c.email, ad: c.address, c: c.city, pin: c.pin, py: pay, tot: t.total, it: items.map(i => [i.name, i.opt, i.qty, i.price]) });
+      link = baseOf(event) + "/ship?t=" + encodeURIComponent(tok);
+    }
+    const [mOwner, mCust] = await Promise.all([
+      sendMail({ to: ownerEmails(), subject: `New order ${rec.id} - ${pay === "Online" ? "PAID" : "COD"} - ${R(t.total)}`, html: ownerMail(rec, link, pinNote), replyTo: c.email }),
+      sendMail({ to: c.email, subject: `Order ${rec.id} confirmed - ${BRAND}`, html: customerMail(rec), replyTo: ownerEmails()[0] })
+    ]);
+    await recordForm(event, { order: rec.id, name: c.name, phone: c.phone, email: c.email, address: c.address + ", " + c.city + " " + c.pin,
+      items: items.map(i => `${i.name} (${i.opt}) x${i.qty} = ${R(i.price * i.qty)}`).join(" | "), total: R(t.total), payment: pay === "Online" ? "PAID ONLINE " + payId : "Cash on Delivery", verified: "server-checked" });
+    return json(200, { ok: true, id: rec.id, emailed: !!mCust, ownerEmailed: !!mOwner });
+  }
+
+  return json(404, { ok: false });
+};
